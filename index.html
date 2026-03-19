@@ -16,13 +16,13 @@
         <div class="logo">🎬</div>
         <div>
           <h1>SceneSync Realtime</h1>
-          <p>Co-op film writing with Firebase</p>
+          <p>Collaborative film writing room</p>
         </div>
       </div>
 
       <div class="room-controls">
         <input id="displayNameInput" type="text" placeholder="Your display name" maxlength="40" />
-        <input id="roomIdInput" type="text" placeholder="Room ID (e.g. midnight-heist)" maxlength="60" />
+        <input id="roomIdInput" type="text" placeholder="Room ID (example: midnight-heist)" maxlength="60" />
         <button id="createRoomBtn" class="btn primary">Create / Open Room</button>
         <button id="copyRoomBtn" class="btn">Copy Room ID</button>
       </div>
@@ -48,7 +48,7 @@
 
       <section class="panel editor-panel">
         <div class="panel-header">
-          <h2>Script Editor</h2>
+          <h2>Screenplay Page</h2>
           <div class="panel-actions">
             <button class="btn small" data-insert="INT. ">INT.</button>
             <button class="btn small" data-insert="EXT. ">EXT.</button>
@@ -70,25 +70,22 @@
           <input id="sceneMoodInput" type="text" placeholder="Mood / purpose" />
         </div>
 
-        <div class="editor-grid">
-          <div class="editor-column">
-            <div class="subhead">
-              <strong>Draft</strong>
-              <span id="editorInfo">No scene selected</span>
-            </div>
-            <textarea
-              id="sceneContentInput"
-              class="script-editor"
-              spellcheck="false"
-              placeholder="Write your scene..."
-            ></textarea>
+        <div class="screenplay-wrap">
+          <div class="subhead">
+            <strong>Write directly on the page</strong>
+            <span id="editorInfo">No scene selected</span>
           </div>
 
-          <div class="editor-column">
-            <div class="subhead">
-              <strong>Preview</strong>
-            </div>
-            <div id="preview" class="preview"></div>
+          <div class="editor-stage">
+            <div
+              id="screenplayEditor"
+              class="screenplay-editor"
+              contenteditable="true"
+              spellcheck="false"
+              data-placeholder="Write your scene here..."
+            ></div>
+
+            <div id="autocompleteBox" class="autocomplete hidden"></div>
           </div>
         </div>
       </section>
@@ -126,7 +123,6 @@
     </main>
   </div>
 
-  <script type="module" src="firebase-config.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>
