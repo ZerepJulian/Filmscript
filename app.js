@@ -45,9 +45,8 @@ const els = {
   sceneTitleInput: document.getElementById("sceneTitleInput"),
   sceneLocationInput: document.getElementById("sceneLocationInput"),
   sceneMoodInput: document.getElementById("sceneMoodInput"),
-  sceneContentInput: document.getElementById("sceneContentInput"),
   editorInfo: document.getElementById("editorInfo"),
-  preview: document.getElementById("preview"),
+  screenplayEditor: document.getElementById("screenplayEditor"),
 
   commentInput: document.getElementById("commentInput"),
   addCommentBtn: document.getElementById("addCommentBtn"),
@@ -56,7 +55,9 @@ const els = {
   snapshotList: document.getElementById("snapshotList"),
   saveSnapshotBtn: document.getElementById("saveSnapshotBtn"),
 
-  presenceList: document.getElementById("presenceList")
+  presenceList: document.getElementById("presenceList"),
+
+  autocompleteBox: document.getElementById("autocompleteBox")
 };
 
 const state = {
@@ -69,7 +70,15 @@ const state = {
   selectedSceneId: null,
   unsubscribers: [],
   heartbeatIntervalId: null,
-  saveTimers: new Map()
+  saveTimers: new Map(),
+  suppressEditorInput: false,
+  autocomplete: {
+    open: false,
+    items: [],
+    activeIndex: 0,
+    range: null,
+    query: ""
+  }
 };
 
 const LOCAL_KEYS = {
@@ -114,13 +123,19 @@ function bindUI() {
   els.sceneTitleInput.addEventListener("input", debounceScenePatch);
   els.sceneLocationInput.addEventListener("input", debounceScenePatch);
   els.sceneMoodInput.addEventListener("input", debounceScenePatch);
-  els.sceneContentInput.addEventListener("input", () => {
-    renderPreview(els.sceneContentInput.value);
-    debounceScenePatch();
+
+  els.screenplayEditor.addEventListener("input", handleEditorInput);
+  els.screenplayEditor.addEventListener("keydown", handleEditorKeydown);
+  els.screenplayEditor.addEventListener("click", () => {
+    closeAutocomplete();
+    queueEditorReformat();
+  });
+  els.screenplayEditor.addEventListener("keyup", () => {
+    updateAutocomplete();
   });
 
   document.querySelectorAll("[data-insert]").forEach((btn) => {
-    btn.addEventListener("click", () => insertAtCursor(btn.dataset.insert));
+    btn.addEventListener("click", () => insertTextAtCaret(btn.dataset.insert));
   });
 
   document.querySelectorAll("[data-format]").forEach((btn) => {
@@ -129,6 +144,12 @@ function bindUI() {
 
   window.addEventListener("beforeunload", () => {
     markOffline();
+  });
+
+  document.addEventListener("click", (event) => {
+    if (!els.autocompleteBox.contains(event.target) && event.target !== els.screenplayEditor) {
+      closeAutocomplete();
+    }
   });
 }
 
@@ -209,6 +230,10 @@ function subscribeToRoom(roomId) {
   });
 
   const unsubScenes = onSnapshot(query(scenesRef, orderBy("order", "asc")), (snap) => {
+    const oldSelected = state.selectedSceneId;
+    const oldScene = getSelectedScene();
+    const oldContent = oldScene ? getEditorPlainText() : "";
+
     state.scenes = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
     if (!state.selectedSceneId && state.scenes.length) {
@@ -220,7 +245,16 @@ function subscribeToRoom(roomId) {
     }
 
     renderSceneList();
-    renderSelectedSceneEditor();
+
+    const currentScene = getSelectedScene();
+    const remoteContent = currentScene?.content || "";
+    const isSameScene = oldSelected && currentScene && oldSelected === currentScene.id;
+    const editorIsFocused = document.activeElement === els.screenplayEditor;
+
+    if (!editorIsFocused || !isSameScene || oldContent === remoteContent) {
+      renderSelectedSceneEditor();
+    }
+
     subscribeToCommentsForSelectedScene();
     subscribeToSnapshotsForSelectedScene();
   });
@@ -463,9 +497,8 @@ function renderSelectedSceneEditor() {
     els.sceneTitleInput.value = "";
     els.sceneLocationInput.value = "";
     els.sceneMoodInput.value = "";
-    els.sceneContentInput.value = "";
+    setEditorPlainText("");
     els.editorInfo.textContent = "No scene selected";
-    els.preview.innerHTML = "";
     renderComments();
     renderSnapshots([]);
     return;
@@ -474,22 +507,100 @@ function renderSelectedSceneEditor() {
   els.sceneTitleInput.value = scene.title || "";
   els.sceneLocationInput.value = scene.location || "";
   els.sceneMoodInput.value = scene.mood || "";
-  els.sceneContentInput.value = scene.content || "";
+
+  setEditorPlainText(scene.content || "");
 
   const updatedLabel = scene.updatedAt?.toDate
     ? scene.updatedAt.toDate().toLocaleString()
     : "recently";
 
   els.editorInfo.textContent = `Last edited by ${scene.updatedByName || "Unknown"} · ${updatedLabel}`;
-  renderPreview(scene.content || "");
 }
 
-function renderPreview(text) {
-  const lines = String(text || "").split("\n");
-  els.preview.innerHTML = lines.map((line, index) => {
+function handleEditorInput() {
+  if (state.suppressEditorInput) return;
+  preserveSelectionDuringReformat();
+  updateAutocomplete();
+  debounceScenePatch();
+}
+
+function handleEditorKeydown(event) {
+  if (state.autocomplete.open) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveAutocomplete(1);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveAutocomplete(-1);
+      return;
+    }
+    if (event.key === "Enter" || event.key === "Tab") {
+      event.preventDefault();
+      applyAutocompleteSelection();
+      return;
+    }
+    if (event.key === "Escape") {
+      closeAutocomplete();
+      return;
+    }
+  }
+
+  if (event.key === "Tab") {
+    event.preventDefault();
+    insertTextAtCaret("    ");
+    return;
+  }
+
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+    event.preventDefault();
+    patchSelectedScene().catch(console.error);
+    return;
+  }
+
+  window.setTimeout(() => {
+    updateAutocomplete();
+  }, 0);
+}
+
+function queueEditorReformat() {
+  window.setTimeout(() => {
+    preserveSelectionDuringReformat();
+  }, 0);
+}
+
+function preserveSelectionDuringReformat() {
+  const offset = getCaretCharacterOffsetWithin(els.screenplayEditor);
+  const text = getEditorPlainText();
+  renderFormattedEditor(text);
+  setCaretCharacterOffsetWithin(els.screenplayEditor, Math.min(offset, text.length));
+}
+
+function renderFormattedEditor(text) {
+  const lines = splitLines(text);
+  const html = lines.map((line, index) => {
     const cls = classifyLine(lines, index);
-    return `<div class="preview-line ${cls}">${escapeHtml(line || " ")}</div>`;
+    const content = line === "" ? " " : escapeHtml(line);
+    return `<div class="line ${cls}" data-line-index="${index}">${content}</div>`;
   }).join("");
+
+  state.suppressEditorInput = true;
+  els.screenplayEditor.innerHTML = html;
+  state.suppressEditorInput = false;
+}
+
+function getEditorPlainText() {
+  const text = els.screenplayEditor.innerText.replace(/\u00A0/g, " ");
+  return normalizeEditorText(text);
+}
+
+function setEditorPlainText(text) {
+  renderFormattedEditor(normalizeEditorText(text));
+}
+
+function normalizeEditorText(text) {
+  return String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
 async function patchSelectedScene() {
@@ -499,11 +610,13 @@ async function patchSelectedScene() {
   const sceneRef = doc(db, "rooms", state.roomId, "scenes", scene.id);
   setSaving("Saving scene...");
 
+  const content = getEditorPlainText();
+
   await updateDoc(sceneRef, {
     title: els.sceneTitleInput.value.trim() || "Untitled Scene",
     location: els.sceneLocationInput.value.trim(),
     mood: els.sceneMoodInput.value.trim(),
-    content: els.sceneContentInput.value,
+    content,
     updatedAt: serverTimestamp(),
     updatedByName: getDisplayName(),
     updatedByUid: state.user.uid
@@ -513,7 +626,7 @@ async function patchSelectedScene() {
 }
 
 function debounceScenePatch() {
-  debounce("scene-patch", patchSelectedScene, 350);
+  debounce("scene-patch", patchSelectedScene, 450);
 }
 
 async function moveScene(sceneId, delta) {
@@ -618,7 +731,7 @@ async function saveSnapshot() {
 
   await addDoc(collection(db, "rooms", state.roomId, "scenes", scene.id, "snapshots"), {
     name: name.trim(),
-    content: els.sceneContentInput.value,
+    content: getEditorPlainText(),
     authorUid: state.user.uid,
     authorName: getDisplayName(),
     createdAt: serverTimestamp()
@@ -671,8 +784,7 @@ function renderSnapshots(snapshots) {
       if (!hit) return;
 
       const data = hit.data();
-      els.sceneContentInput.value = data.content || "";
-      renderPreview(data.content || "");
+      setEditorPlainText(data.content || "");
       await patchSelectedScene();
     });
   });
@@ -725,54 +837,51 @@ function debounce(key, fn, wait) {
   state.saveTimers.set(key, id);
 }
 
-function insertAtCursor(text) {
-  const ta = els.sceneContentInput;
-  const start = ta.selectionStart;
-  const end = ta.selectionEnd;
-  const value = ta.value;
-
-  ta.value = value.slice(0, start) + text + value.slice(end);
-  ta.selectionStart = ta.selectionEnd = start + text.length;
-  ta.focus();
-  renderPreview(ta.value);
+function insertTextAtCaret(text) {
+  els.screenplayEditor.focus();
+  document.execCommand("insertText", false, text);
+  preserveSelectionDuringReformat();
+  updateAutocomplete();
   debounceScenePatch();
 }
 
 function applyFormat(type) {
-  const ta = els.sceneContentInput;
-  const start = ta.selectionStart;
-  const end = ta.selectionEnd;
-  const value = ta.value;
+  const text = getEditorPlainText();
+  const caret = getCaretCharacterOffsetWithin(els.screenplayEditor);
+  const lineInfo = getLineInfoAtOffset(text, caret);
 
-  const lineStart = value.lastIndexOf("\n", start - 1) + 1;
-  const lineEndIndex = value.indexOf("\n", end);
-  const lineEnd = lineEndIndex === -1 ? value.length : lineEndIndex;
-  const line = value.slice(lineStart, lineEnd);
-
-  let replacement = line;
+  let replacement = lineInfo.lineText;
 
   switch (type) {
     case "character":
-      replacement = (line.trim() || "CHARACTER").toUpperCase();
+      replacement = (lineInfo.lineText.trim() || "CHARACTER").toUpperCase();
       break;
     case "parenthetical":
-      replacement = line.trim().startsWith("(") ? line.trim() : `(${line.trim() || "beat"})`;
+      replacement = lineInfo.lineText.trim().startsWith("(")
+        ? lineInfo.lineText.trim()
+        : `(${lineInfo.lineText.trim() || "beat"})`;
       break;
     case "transition":
-      replacement = (line.trim() || "CUT TO:").toUpperCase();
+      replacement = (lineInfo.lineText.trim() || "CUT TO:").toUpperCase();
       if (!replacement.endsWith(":")) replacement += ":";
       break;
     default:
       return;
   }
 
-  ta.value = value.slice(0, lineStart) + replacement + value.slice(lineEnd);
-  ta.selectionStart = lineStart;
-  ta.selectionEnd = lineStart + replacement.length;
-  ta.focus();
+  const updated =
+    text.slice(0, lineInfo.lineStart) +
+    replacement +
+    text.slice(lineInfo.lineEnd);
 
-  renderPreview(ta.value);
+  setEditorPlainText(updated);
+  const nextCaret = lineInfo.lineStart + replacement.length;
+  setCaretCharacterOffsetWithin(els.screenplayEditor, nextCaret);
   debounceScenePatch();
+}
+
+function splitLines(text) {
+  return normalizeEditorText(text).split("\n");
 }
 
 function classifyLine(lines, index) {
@@ -793,6 +902,222 @@ function classifyLine(lines, index) {
     return "dialogue";
   }
   return "";
+}
+
+function updateAutocomplete() {
+  const scene = getSelectedScene();
+  if (!scene) {
+    closeAutocomplete();
+    return;
+  }
+
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0 || !selection.isCollapsed) {
+    closeAutocomplete();
+    return;
+  }
+
+  const text = getEditorPlainText();
+  const caret = getCaretCharacterOffsetWithin(els.screenplayEditor);
+  const info = getLineInfoAtOffset(text, caret);
+  const currentLine = info.lineText;
+  const prefix = currentLine.trim();
+
+  if (!/^[A-Z][A-Z ]{0,30}$/i.test(prefix) || currentLine !== prefix) {
+    closeAutocomplete();
+    return;
+  }
+
+  const matches = getCharacterNameMatches(prefix);
+  if (!matches.length || (matches.length === 1 && matches[0] === prefix.toUpperCase())) {
+    closeAutocomplete();
+    return;
+  }
+
+  const range = selection.getRangeAt(0).cloneRange();
+  const rect = range.getBoundingClientRect();
+  const editorRect = els.screenplayEditor.getBoundingClientRect();
+
+  state.autocomplete.open = true;
+  state.autocomplete.items = matches;
+  state.autocomplete.activeIndex = 0;
+  state.autocomplete.query = prefix;
+  state.autocomplete.range = {
+    start: info.lineStart,
+    end: info.lineEnd
+  };
+
+  els.autocompleteBox.innerHTML = matches.map((name, index) => `
+    <div class="autocomplete-item ${index === 0 ? "active" : ""}" data-index="${index}">
+      ${escapeHtml(name)}
+    </div>
+  `).join("");
+
+  els.autocompleteBox.classList.remove("hidden");
+  els.autocompleteBox.style.left = `${Math.max(12, rect.left - editorRect.left + els.screenplayEditor.scrollLeft)}px`;
+  els.autocompleteBox.style.top = `${Math.max(12, rect.bottom - editorRect.top + els.screenplayEditor.scrollTop + 8)}px`;
+
+  els.autocompleteBox.querySelectorAll(".autocomplete-item").forEach((item) => {
+    item.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      const index = Number(item.dataset.index);
+      state.autocomplete.activeIndex = index;
+      applyAutocompleteSelection();
+    });
+  });
+}
+
+function moveAutocomplete(delta) {
+  if (!state.autocomplete.open) return;
+  const len = state.autocomplete.items.length;
+  state.autocomplete.activeIndex = (state.autocomplete.activeIndex + delta + len) % len;
+  renderAutocompleteActive();
+}
+
+function renderAutocompleteActive() {
+  els.autocompleteBox.querySelectorAll(".autocomplete-item").forEach((node, index) => {
+    node.classList.toggle("active", index === state.autocomplete.activeIndex);
+  });
+}
+
+function applyAutocompleteSelection() {
+  if (!state.autocomplete.open || !state.autocomplete.items.length) return;
+
+  const value = state.autocomplete.items[state.autocomplete.activeIndex];
+  const text = getEditorPlainText();
+  const range = state.autocomplete.range;
+  if (!range) return;
+
+  const updated =
+    text.slice(0, range.start) +
+    value +
+    text.slice(range.end);
+
+  setEditorPlainText(updated);
+  setCaretCharacterOffsetWithin(els.screenplayEditor, range.start + value.length);
+  closeAutocomplete();
+  debounceScenePatch();
+}
+
+function closeAutocomplete() {
+  state.autocomplete.open = false;
+  state.autocomplete.items = [];
+  state.autocomplete.activeIndex = 0;
+  state.autocomplete.range = null;
+  state.autocomplete.query = "";
+  els.autocompleteBox.classList.add("hidden");
+  els.autocompleteBox.innerHTML = "";
+}
+
+function getCharacterNameMatches(prefix) {
+  const names = extractCharacterNamesFromScenes();
+  const upperPrefix = prefix.toUpperCase();
+  return [...names]
+    .filter((name) => name.startsWith(upperPrefix))
+    .sort((a, b) => a.localeCompare(b))
+    .slice(0, 6);
+}
+
+function extractCharacterNamesFromScenes() {
+  const names = new Set();
+
+  state.scenes.forEach((scene) => {
+    splitLines(scene.content || "").forEach((line) => {
+      const trimmed = line.trim();
+      if (
+        trimmed &&
+        trimmed === trimmed.toUpperCase() &&
+        /[A-Z]/.test(trimmed) &&
+        trimmed.length < 32 &&
+        !trimmed.includes(".") &&
+        !trimmed.endsWith(":") &&
+        !trimmed.startsWith("(")
+      ) {
+        names.add(trimmed);
+      }
+    });
+  });
+
+  return names;
+}
+
+function getLineInfoAtOffset(text, offset) {
+  const normalized = normalizeEditorText(text);
+  let lineStart = 0;
+  let lineEnd = normalized.length;
+
+  for (let i = offset - 1; i >= 0; i--) {
+    if (normalized[i] === "\n") {
+      lineStart = i + 1;
+      break;
+    }
+  }
+
+  for (let i = offset; i < normalized.length; i++) {
+    if (normalized[i] === "\n") {
+      lineEnd = i;
+      break;
+    }
+  }
+
+  return {
+    lineStart,
+    lineEnd,
+    lineText: normalized.slice(lineStart, lineEnd)
+  };
+}
+
+function getCaretCharacterOffsetWithin(element) {
+  const selection = window.getSelection();
+  if (!selection || selection.rangeCount === 0) return 0;
+
+  const range = selection.getRangeAt(0);
+  const preCaretRange = range.cloneRange();
+  preCaretRange.selectNodeContents(element);
+  preCaretRange.setEnd(range.endContainer, range.endOffset);
+  return preCaretRange.toString().length;
+}
+
+function setCaretCharacterOffsetWithin(element, offset) {
+  const selection = window.getSelection();
+  const range = document.createRange();
+
+  let current = 0;
+  let found = false;
+
+  function walk(node) {
+    if (found) return;
+
+    if (node.nodeType === Node.TEXT_NODE) {
+      const next = current + node.nodeValue.length;
+      if (offset <= next) {
+        range.setStart(node, offset - current);
+        range.collapse(true);
+        found = true;
+      }
+      current = next;
+      return;
+    }
+
+    for (const child of node.childNodes) {
+      walk(child);
+      if (found) return;
+    }
+
+    if (node.nodeName === "DIV" || node.nodeName === "BR") {
+      current += 1;
+    }
+  }
+
+  walk(element);
+
+  if (!found) {
+    range.selectNodeContents(element);
+    range.collapse(false);
+  }
+
+  selection.removeAllRanges();
+  selection.addRange(range);
 }
 
 function countWords(text) {
